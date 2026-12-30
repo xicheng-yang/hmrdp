@@ -85,6 +85,13 @@ export const setViewPan: (on: boolean) => void;
  *  会话断开后自动摘掉，重连需重新设置；不传 = 摘掉 */
 export const setViewPanCallback: (cb?: (phase: number, dyPx: number) => void) => void;
 
+/** 远端（Windows）光标形状变更回调，用来把本机鼠标指针换成远端的光标。
+ *  kind 0=远端隐藏了光标 1=远端要求默认箭头 2=新形状；kind=2 时 bytes 为 w*h*4 字节的
+ *  BGRA8888（直通 alpha），hotX/hotY 为热点。须在 connect() 之前设置（首个形状紧跟连接成功下发）；
+ *  会话断开后自动摘掉，重连需重新设置；不传 = 摘掉 */
+export const setCursorCallback: (cb?: (kind: number, w: number, h: number, hotX: number, hotY: number,
+  bytes?: Uint8Array) => void) => void;
+
 /** 长按计时满：在当前位置发一次右键（坐标为 surface 像素；触控板模式下忽略坐标，
  *  右键落在虚拟指针处）。发完本次触摸序列作废，抬起时不再补左键单击。 */
 export const sendLongPressRightClick: (surfaceX: number, surfaceY: number) => void;

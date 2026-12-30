@@ -14,7 +14,7 @@ import { SoftKeyboard, ImeKeyBar, SOFT_KB_H, IME_BAR_H, IME_HANDLE_H, ACT_IME, A
 import { isPcDevice, isLargeScreen, defaultScalePercent } from '../model/DeviceKit';
 import { DesktopHotkey, SettingsStore, defaultDesktopHotkey, hotkeyLabel,
   MOD_CTRL, MOD_ALT, MOD_SHIFT } from '../model/SettingsStore';
-import { inputConsumer, KeyCode } from '@kit.InputKit';
+import { inputConsumer, KeyCode, pointer } from '@kit.InputKit';
 import { SessionAliveResponder } from '../model/SessionProbe';
 
 /** libhmrdp.so 的 TouchHold 本地镜像 */
@@ -40,6 +40,10 @@ const RING_D = 28;
 
 /** 触控板模式画面跟随指针时，指针离可见区上下边缘至少留这么多（vp） */
 const FOLLOW_MARGIN = 48;
+/** 原生远端光标回调的 kind（与 rdp_session.h 的 kPointer* 对应） */
+const CURSOR_HIDDEN = 0;
+const CURSOR_DEFAULT = 1;
+const CURSOR_SHAPE = 2;
 /** 原生单指上推画面回调的阶段（与 input_mapper.h 的 kViewPan* 对应） */
 const VIEW_PAN_START = 0;
 const VIEW_PAN_UPDATE = 1;
@@ -278,6 +282,13 @@ export struct SessionPage {
   private wheelAccum: number = 0;
   private wheelUnit: number = 0;
   private wheelLogged: number = 0;
+  /** 按滚轮速度折算后不足 1 个滚动单位的余量（单位 = WHEEL_DELTA 的 1/120） */
+  private wheelOut: number = 0;
+  // 远端光标 -> 本机鼠标指针：窗口 id（-1 = 还没拿到）与当前占用的光标位图
+  private cursorWinId: number = -1;
+  private cursorPm: image.PixelMap | undefined = undefined;
+  private cursorCustom: boolean = false;
+  private cursorErrLogged: number = 0;
   private pathStack: NavPathStack | null = null;
   private params: SessionParams = new SessionParams();
   private closing: boolean = false;
@@ -904,6 +915,113 @@ export struct SessionPage {
     if (this.stickyMods !== 0) {
       this.stickyMods = 0; // 粘滞只作用于下一个键
     }
+  }
+
+  // ---- 滚轮速度 ----
+
+  /** 发 notches 档滚轮，按这台电脑的滚轮速度折算。
+   *  RDP 的滚动量是连续值（120 = 一档），慢速档直接发不足 120 的量：Windows 按比例少滚几行，
+   *  比「攒够一整档再发」跟手。折算后的小数余量留到下次，长距离滚动不丢量。 */
+  private sendWheelNotches(notches: number, x: number, y: number): void {
+    let speed = this.params.wheelSpeed;
+    if (!(speed > 0)) {
+      speed = 100;
+    }
+    this.wheelOut += notches * 120 * speed / 100;
+    const delta = Math.trunc(this.wheelOut);
+    if (delta !== 0) {
+      this.wheelOut -= delta;
+      hmrdp.sendWheel(delta, x, y);
+    }
+  }
+
+  // ---- 远端光标 -> 本机鼠标指针 ----
+
+  /** 让原生把 Windows 的光标形状回传过来，设成本窗口的自定义鼠标指针：指针仍由鸿蒙合成器
+   *  跟着物理鼠标画（零延迟），只是长相换成远端此刻的光标（箭头/工字/手型/缩放箭头…）。
+   *  必须在 connect 之前挂：首个光标形状紧跟着连接成功就下发，晚了会漏掉。 */
+  private setupRemoteCursor(): void {
+    try {
+      hmrdp.setCursorCallback((kind: number, w: number, h: number, hotX: number, hotY: number,
+        bytes?: Uint8Array) => {
+        this.onRemoteCursor(kind, w, h, hotX, hotY, bytes);
+      });
+    } catch (e) {
+      const err = e as BusinessError;
+      console.error(`HMRDP setCursorCallback 失败: code=${err.code} ${err.message}`);
+    }
+    if (this.cursorWinId < 0) {
+      window.getLastWindow(this.ctx()).then((win: window.Window) => {
+        this.cursorWinId = win.getWindowProperties().id;
+      }).catch(() => {
+      });
+    }
+  }
+
+  private onRemoteCursor(kind: number, w: number, h: number, hotX: number, hotY: number,
+    bytes?: Uint8Array): void {
+    if (this.cursorWinId < 0 || this.closing) {
+      return;
+    }
+    try {
+      if (kind === CURSOR_DEFAULT) {
+        this.restoreLocalCursor();
+        return;
+      }
+      let pm: image.PixelMap;
+      let fx = 0;
+      let fy = 0;
+      if (kind === CURSOR_SHAPE && bytes !== undefined && w > 0 && h > 0 && bytes.length >= w * h * 4) {
+        // 原生给的是直通 alpha 的 BGRA8888，正是 createPixelMap 对源数据的默认解释
+        pm = image.createPixelMapSync(bytes.buffer, { size: { width: w, height: h } });
+        fx = Math.min(Math.max(0, hotX), w - 1);
+        fy = Math.min(Math.max(0, hotY), h - 1);
+      } else if (kind === CURSOR_HIDDEN) {
+        // 远端把光标藏起来了（如打字时）：换一张全透明的，系统指针也就看不见了
+        pm = image.createPixelMapSync(new ArrayBuffer(4), { size: { width: 1, height: 1 } });
+      } else {
+        return;
+      }
+      pointer.setCustomCursorSync(this.cursorWinId, pm, fx, fy);
+      this.cursorCustom = true;
+      const old = this.cursorPm;
+      this.cursorPm = pm;
+      if (old !== undefined) {
+        old.release().catch(() => {
+        });
+      }
+    } catch (e) {
+      if (this.cursorErrLogged < 3) {
+        this.cursorErrLogged++;
+        const err = e as BusinessError;
+        console.warn(`HMRDP 设置远端光标失败 kind=${kind} ${w}x${h}: code=${err.code} ${err.message}`);
+      }
+    }
+  }
+
+  /** 还原成鸿蒙自己的箭头（断开、离开会话、远端要求默认光标时） */
+  private restoreLocalCursor(): void {
+    if (this.cursorCustom && this.cursorWinId >= 0) {
+      try {
+        pointer.setPointerStyleSync(this.cursorWinId, pointer.PointerStyle.DEFAULT);
+      } catch (e) {
+      }
+    }
+    this.cursorCustom = false;
+    const old = this.cursorPm;
+    this.cursorPm = undefined;
+    if (old !== undefined) {
+      old.release().catch(() => {
+      });
+    }
+  }
+
+  private teardownRemoteCursor(): void {
+    try {
+      hmrdp.setCursorCallback();
+    } catch (e) {
+    }
+    this.restoreLocalCursor();
   }
 
   // ---- 长按 = 右键（两种触摸模式都适用；双指轻点那条路照旧保留）----
@@ -1592,6 +1710,7 @@ export struct SessionPage {
     this.errorText = '';
     this.statusText = '正在连接…';
     hmrdp.setTouchMode(this.trackpadMode); // 同步全局触摸映射器状态
+    this.setupRemoteCursor();
     const ok: boolean = hmrdp.connect(config, (state: number, message: string) => {
       this.onSessionState(state, message);
     }, (request: HmCertRequest) => {
@@ -1602,6 +1721,7 @@ export struct SessionPage {
       this.onClipImageFromRemote(bytes);
     });
     if (!ok) {
+      this.teardownRemoteCursor();
       this.errorText = '无法启动会话（可能已有连接未结束）';
     }
   }
@@ -1646,6 +1766,7 @@ export struct SessionPage {
       this.connected = false;
       this.reconnecting = false;
       this.stopKeepAlive();
+      this.restoreLocalCursor(); // 错误面板/离开时用回本机箭头；回调已随会话结束被原生摘掉
       if (this.closing) {
         return;
       }
@@ -1937,10 +2058,10 @@ export struct SessionPage {
             }
             if (event.sourceTool === SourceTool.MOUSE) {
               // 鼠标滚轮：系统对每个物理档位恰好上报一次轴事件，所以一次事件就发一档
-              // WHEEL_DELTA(120)，与宿主机滚一格滚同样行数，1:1 不放大。
+              // WHEEL_DELTA(120)，再按这台电脑设的滚轮速度折算（见 sendWheelNotches）。
               this.wheelUnit = Math.abs(v); // 记下一档的轴值量纲，供触摸板折算
               this.wheelAccum = 0;
-              hmrdp.sendWheel(v > 0 ? -120 : 120, event.x, event.y);
+              this.sendWheelNotches(v > 0 ? -1 : 1, event.x, event.y);
               return;
             }
             // 触摸板双指滚动是连续量，按“一档轴值”折算成档数，凑满整档才下发，
@@ -1950,7 +2071,7 @@ export struct SessionPage {
             const notches = Math.trunc(this.wheelAccum);
             if (notches !== 0) {
               this.wheelAccum -= notches;
-              hmrdp.sendWheel(notches * 120, event.x, event.y);
+              this.sendWheelNotches(notches, event.x, event.y);
             }
           })
 
@@ -2121,6 +2242,7 @@ export struct SessionPage {
       this.teardownKeyInterception();
       this.teardownKeyboardWatch();
       this.releaseKeyboard();
+      this.teardownRemoteCursor();
       hmrdp.disconnect();
     })
   }

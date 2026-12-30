@@ -63,6 +63,14 @@ using ClipCallback = void (*)(const char* utf8Text, void* userData);
 // 远端剪贴板图片(PNG) -> ArkTS（RDP 线程调用，实现方负责线程安全）
 using ClipImageCallback = void (*)(const uint8_t* data, size_t len, void* userData);
 
+// 远端光标形状 -> ArkTS（RDP 线程调用，实现方负责线程安全并自行拷贝 bgra）。
+// kind 见 kPointer*；仅 kPointerShape 带像素（w*h*4，BGRA32 直通 alpha）与热点
+constexpr int32_t kPointerHidden = 0;
+constexpr int32_t kPointerDefault = 1;
+constexpr int32_t kPointerShape = 2;
+using PointerShapeCallback = void (*)(int32_t kind, const uint8_t* bgra, uint32_t width, uint32_t height,
+                                      uint32_t hotX, uint32_t hotY, void* userData);
+
 // 远端下发的指针形状。FreeRDP 按 rdpPointer::size 分配后以 rdpPointer* 传回，
 // 所以 base 必须是首成员；无构造函数（calloc 出来的），像素缓冲手动管理。
 struct HmPointer {
@@ -76,6 +84,8 @@ public:
     void SetCertCallback(CertCallback cb, void* userData);
     void SetClipCallback(ClipCallback cb, void* userData);
     void SetClipImageCallback(ClipImageCallback cb, void* userData);
+    // Start() 之前设置；之后只读
+    void SetPointerShapeCallback(PointerShapeCallback cb, void* userData);
     // ArkTS：本地剪贴板文本变更时调用（任意线程），触发向远端广告文本格式
     void SetLocalClipboardText(const char* utf8Text);
     // ArkTS：本地剪贴板图片变更时调用（任意线程，PNG 字节），触发向远端广告图片格式
@@ -263,6 +273,9 @@ private:
     std::mutex inputMutex_;
     std::deque<InputEvent> inputQueue_;
     HANDLE inputSignal_ = nullptr;
+
+    PointerShapeCallback pointerShapeCb_ = nullptr;
+    void* pointerShapeCbUserData_ = nullptr;
 
     CertCallback certCb_ = nullptr;
     void* certCbUserData_ = nullptr;

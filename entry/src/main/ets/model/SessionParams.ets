@@ -18,6 +18,8 @@ export class SessionParams {
   fullscreen: boolean = false;
   /** 初始是否为触控板模式（取自该电脑上次的选择） */
   trackpad: boolean = false;
+  /** 鼠标滚轮/触摸板滚动速度百分比（100 = 一档滚轮发远端一档） */
+  wheelSpeed: number = 100;
   /** 共享给远程的本地文件夹（见 ShareFolders）；undefined = 默认下载根 */
   shareDir?: ShareDir;
   /** 是否在独立会话窗口(SessionAbility)中运行；true 时断开=关闭该窗口 */

@@ -52,6 +52,17 @@ const SCALES: ScaleOption[] = [
   { label: '300%', value: 300 },
 ];
 
+/** 滚轮速度档位（百分比）。100 = 本机滚一档，远端也滚一档 */
+const WHEEL_SPEEDS: ScaleOption[] = [
+  { label: '25%（最慢）', value: 25 },
+  { label: '50%', value: 50 },
+  { label: '75%', value: 75 },
+  { label: '100%（默认）', value: 100 },
+  { label: '150%', value: 150 },
+  { label: '200%', value: 200 },
+];
+const WHEEL_SPEED_DEFAULT_INDEX = 3;
+
 @Component
 export struct EditPCPage {
   @State hostname: string = '';
@@ -61,6 +72,7 @@ export struct EditPCPage {
   @State hasSavedPassword: boolean = false;
   @State resolutionIndex: number = 0;
   @State scaleIndex: number = 0;
+  @State wheelSpeedIndex: number = WHEEL_SPEED_DEFAULT_INDEX;
   @State editingId: string = '';
   @State shareDir: ShareDir | undefined = { base: DEFAULT_SHARE_DIR.base, sub: DEFAULT_SHARE_DIR.sub };
   @State accounts: AccountEntry[] = [];
@@ -249,6 +261,8 @@ export struct EditPCPage {
     this.resolutionIndex = Math.max(0, RESOLUTIONS.findIndex((r) =>
       r.width === pc.width && r.height === pc.height && (r.fullscreen === true) === pcFull));
     this.scaleIndex = Math.max(0, SCALES.findIndex((s) => s.value === pc.scale));
+    const wi = WHEEL_SPEEDS.findIndex((s) => s.value === (pc.wheelSpeed ?? 100));
+    this.wheelSpeedIndex = wi >= 0 ? wi : WHEEL_SPEED_DEFAULT_INDEX;
   }
 
   private parseHost(): string[] | null {
@@ -338,6 +352,9 @@ export struct EditPCPage {
       height: RESOLUTIONS[this.resolutionIndex].height,
       scale: SCALES[this.scaleIndex].value,
       fullscreen: RESOLUTIONS[this.resolutionIndex].fullscreen === true,
+      // 会话内切换的触摸模式只存在这条记录上，编辑保存不能把它冲掉
+      trackpad: old?.trackpad,
+      wheelSpeed: WHEEL_SPEEDS[this.wheelSpeedIndex].value,
       shareDir: this.shareDir,
       createdAt: old?.createdAt ?? Date.now(),
       lastUsedAt: old?.lastUsedAt ?? 0
@@ -609,6 +626,20 @@ export struct EditPCPage {
               .value(SCALES[this.scaleIndex].label)
               .onSelect((index: number) => {
                 this.scaleIndex = index;
+              })
+          }
+          .width('100%')
+
+          this.sectionTitle('鼠标')
+          Row() {
+            Text('滚轮速度')
+              .fontSize(15)
+            Blank()
+            Select(WHEEL_SPEEDS.map((s): SelectOption => ({ value: s.label })))
+              .selected(this.wheelSpeedIndex)
+              .value(WHEEL_SPEEDS[this.wheelSpeedIndex].label)
+              .onSelect((index: number) => {
+                this.wheelSpeedIndex = index;
               })
           }
           .width('100%')

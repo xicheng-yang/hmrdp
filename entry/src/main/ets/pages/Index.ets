@@ -97,6 +97,7 @@ struct Index {
     const params = new SessionParams(pc.host, pc.port, username, password, domain);
     params.pcId = pc.id;
     params.trackpad = pc.trackpad === true; // 沿用这台电脑上次选的触摸模式
+    params.wheelSpeed = pc.wheelSpeed ?? 100;
     params.width = pc.width;
     params.height = pc.height;
     params.scale = pc.scale;
@@ -136,6 +137,7 @@ struct Index {
         fullscreen: params.fullscreen,
         pcId: params.pcId,
         trackpad: params.trackpad,
+        wheelSpeed: params.wheelSpeed,
         shareDir: params.shareDir ? JSON.stringify(params.shareDir) : ''
       }
     };

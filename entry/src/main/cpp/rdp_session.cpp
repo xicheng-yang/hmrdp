@@ -1218,6 +1218,12 @@ void RdpSession::RequestPresent()
         SetEvent(inputSignal_); // 唤醒事件循环，别等下一个网络事件
 }
 
+void RdpSession::SetPointerShapeCallback(PointerShapeCallback cb, void* userData)
+{
+    pointerShapeCb_ = cb;
+    pointerShapeCbUserData_ = userData;
+}
+
 void RdpSession::OnPointerSet(const HmPointer* pointer)
 {
     {
@@ -1225,6 +1231,10 @@ void RdpSession::OnPointerSet(const HmPointer* pointer)
         pointer_ = pointer;
         pointerHidden_ = false;
     }
+    // 指针回调与 Free 都在 RDP 线程，这里读 pointer 不会和释放撞上
+    if (pointerShapeCb_ && pointer && pointer->bgra)
+        pointerShapeCb_(kPointerShape, pointer->bgra, pointer->base.width, pointer->base.height,
+                        pointer->base.xPos, pointer->base.yPos, pointerShapeCbUserData_);
     if (cursorOverlay_.load())
         RequestPresent();
 }
@@ -1236,6 +1246,8 @@ void RdpSession::OnPointerSetNull()
         pointer_ = nullptr;
         pointerHidden_ = true;
     }
+    if (pointerShapeCb_)
+        pointerShapeCb_(kPointerHidden, nullptr, 0, 0, 0, 0, pointerShapeCbUserData_);
     if (cursorOverlay_.load())
         RequestPresent();
 }
@@ -1247,6 +1259,8 @@ void RdpSession::OnPointerSetDefault()
         pointer_ = nullptr;
         pointerHidden_ = false;
     }
+    if (pointerShapeCb_)
+        pointerShapeCb_(kPointerDefault, nullptr, 0, 0, 0, 0, pointerShapeCbUserData_);
     if (cursorOverlay_.load())
         RequestPresent();
 }

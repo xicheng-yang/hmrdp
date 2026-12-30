@@ -61,6 +61,8 @@ napi_threadsafe_function g_desktopTsfn = nullptr;
 // 单指上推画面的回调（键盘弹出时直接触摸模式的单指拖动）。触摸回调本就在 UI 线程，
 // 走 TSFN 只是为了拿到 env；每个触摸事件至多一次，比轮询跟手
 napi_threadsafe_function g_viewPanTsfn = nullptr;
+// 远端光标形状 -> ArkTS（设成本机鼠标指针）。connect 之前由 setCursorCallback 挂上
+napi_threadsafe_function g_cursorTsfn = nullptr;
 std::atomic<uint32_t> g_desktopMods{ 0 };      // 需要的修饰键位掩码；0 = 未配置
 std::atomic<int32_t> g_desktopKey{ 0 };        // 触发键的 OHOS 键码；0 = 未配置
 std::atomic<uint32_t> g_heldMods{ 0 };         // 自行跟踪的修饰键按下态（物理键位）
@@ -134,6 +136,7 @@ void OnSessionState(SessionState state, const char* message, void* /*userData*/)
     napi_threadsafe_function clipImageTsfn = nullptr;
     napi_threadsafe_function desktopTsfn = nullptr;
     napi_threadsafe_function viewPanTsfn = nullptr;
+    napi_threadsafe_function cursorTsfn = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         tsfn = g_stateTsfn;
@@ -149,8 +152,12 @@ void OnSessionState(SessionState state, const char* message, void* /*userData*/)
             g_desktopTsfn = nullptr;
             viewPanTsfn = g_viewPanTsfn; // 同上，连上后 ArkTS 重新挂
             g_viewPanTsfn = nullptr;
+            cursorTsfn = g_cursorTsfn; // 同上，ArkTS 每次 connect 前重新挂
+            g_cursorTsfn = nullptr;
         }
     }
+    if (cursorTsfn)
+        napi_release_threadsafe_function(cursorTsfn, napi_tsfn_release);
     if (viewPanTsfn)
         napi_release_threadsafe_function(viewPanTsfn, napi_tsfn_release);
     if (desktopTsfn)
@@ -288,6 +295,61 @@ void OnClipboardImage(const uint8_t* data, size_t len, void* /*userData*/)
     auto* png = new std::vector<uint8_t>(data, data + len);
     if (napi_call_threadsafe_function(tsfn, png, napi_tsfn_blocking) != napi_ok)
         delete png;
+}
+
+// ---- TSFN: 远端光标形状 -> ArkTS ----
+
+struct CursorEvent {
+    int32_t kind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hotX;
+    uint32_t hotY;
+    std::vector<uint8_t> bgra;
+};
+
+void CallJsCursorCallback(napi_env env, napi_value jsCallback, void* /*context*/, void* data)
+{
+    std::unique_ptr<CursorEvent> event(static_cast<CursorEvent*>(data));
+    if (!env || !jsCallback || !event)
+        return;
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    napi_value args[6] = {};
+    napi_create_int32(env, event->kind, &args[0]);
+    napi_create_uint32(env, event->width, &args[1]);
+    napi_create_uint32(env, event->height, &args[2]);
+    napi_create_uint32(env, event->hotX, &args[3]);
+    napi_create_uint32(env, event->hotY, &args[4]);
+    args[5] = undefined;
+    if (!event->bgra.empty()) {
+        napi_value arraybuffer = nullptr;
+        void* outBuf = nullptr;
+        if (napi_create_arraybuffer(env, event->bgra.size(), &outBuf, &arraybuffer) != napi_ok)
+            return;
+        memcpy(outBuf, event->bgra.data(), event->bgra.size());
+        if (napi_create_typedarray(env, napi_uint8_array, event->bgra.size(), arraybuffer, 0,
+                                   &args[5]) != napi_ok)
+            return;
+    }
+    napi_call_function(env, undefined, jsCallback, 6, args, nullptr);
+}
+
+void OnPointerShape(int32_t kind, const uint8_t* bgra, uint32_t width, uint32_t height, uint32_t hotX,
+                    uint32_t hotY, void* /*userData*/)
+{
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        tsfn = g_cursorTsfn;
+    }
+    if (!tsfn)
+        return;
+    auto* event = new CursorEvent{ kind, width, height, hotX, hotY, {} };
+    if (kind == hmrdp::kPointerShape && bgra && width > 0 && height > 0)
+        event->bgra.assign(bgra, bgra + 4ull * width * height);
+    if (napi_call_threadsafe_function(tsfn, event, napi_tsfn_blocking) != napi_ok)
+        delete event;
 }
 
 // ---- XComponent 回调（UI 线程）----
@@ -770,6 +832,7 @@ napi_value Connect(napi_env env, napi_callback_info info)
     g_session->SetCertCallback(OnCertRequest, nullptr);
     g_session->SetClipCallback(OnClipboardText, nullptr);
     g_session->SetClipImageCallback(OnClipboardImage, nullptr);
+    g_session->SetPointerShapeCallback(OnPointerShape, nullptr);
     // setTouchMode 常在 connect 之前调用，这里把触控板态补给新会话（重连/重试也走这）
     g_session->SetCursorOverlay(g_touchEnabled.load() && g_touchMapper.IsTrackpad());
     if (g_window)
@@ -948,6 +1011,38 @@ napi_value SetViewPanCallback(napi_env env, napi_callback_info info)
                                                 nullptr, nullptr, CallJsViewPanCallback,
                                                 &g_viewPanTsfn) != napi_ok)
                 g_viewPanTsfn = nullptr;
+        }
+    }
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    return undefined;
+}
+
+// setCursorCallback(cb?: (kind, w, h, hotX, hotY, bytes?) => void) — 远端光标形状回调；不传 = 摘掉
+napi_value SetCursorCallback(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_threadsafe_function old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        old = g_cursorTsfn;
+        g_cursorTsfn = nullptr;
+    }
+    if (old)
+        napi_release_threadsafe_function(old, napi_tsfn_release);
+    if (argc >= 1) {
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, args[0], &vt);
+        if (vt == napi_function) {
+            napi_value resourceName = nullptr;
+            napi_create_string_utf8(env, "hmrdpCursor", NAPI_AUTO_LENGTH, &resourceName);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (napi_create_threadsafe_function(env, args[0], nullptr, resourceName, 0, 1, nullptr,
+                                                nullptr, nullptr, CallJsCursorCallback,
+                                                &g_cursorTsfn) != napi_ok)
+                g_cursorTsfn = nullptr;
         }
     }
     napi_value undefined = nullptr;
@@ -1338,6 +1433,7 @@ napi_value Init(napi_env env, napi_value exports)
         { "setGestureActive", nullptr, SetGestureActive, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setViewPan", nullptr, SetViewPan, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setViewPanCallback", nullptr, SetViewPanCallback, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setCursorCallback", nullptr, SetCursorCallback, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setTouchMode", nullptr, SetTouchMode, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "sendLongPressRightClick", nullptr, SendLongPressRightClick, nullptr, nullptr, nullptr,
           napi_default, nullptr },

@@ -41,6 +41,7 @@ export default class SessionAbility extends UIAbility {
     sp.fullscreen = (p['fullscreen'] as boolean) ?? false;
     sp.pcId = (p['pcId'] as string) ?? '';
     sp.trackpad = (p['trackpad'] as boolean) ?? false;
+    sp.wheelSpeed = (p['wheelSpeed'] as number) ?? 100;
     const sd = (p['shareDir'] as string) ?? '';
     if (sd.length > 0) {
       try {
