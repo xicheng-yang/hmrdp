@@ -259,6 +259,76 @@ void HmOnChannelDisconnected(void* context, const ChannelDisconnectedEventArgs* 
 
 // ---- 指针形状回调：远端光标不在画面里，形状/位置单独下发，本地按需合成 ----
 
+// Windows 的“反色”光标像素（and=1 且 xor=白：工字、十字、WPS/Excel 的调整列宽等）本意是
+// 与背景异或，带 alpha 的位图表达不了。FreeRDP 的近似是按 (x+y)&1 填黑白棋盘格，放到高分屏
+// 上就是一团毛糙的噪点。这里把这些像素改成纯黑，再给贴着它们的透明像素描一圈白边——
+// 深浅背景上都看得清，也是其它 RDP 客户端的通行做法。返回被改写的反色像素数。
+// 掩码布局按 FreeRDP 的解码规则推：行宽按 2 字节对齐；1bpp 自上而下，其余自下而上。
+// 同时要求 FreeRDP 的输出恰好是该位置的棋盘格颜色，布局万一推错也不会误伤正常像素。
+uint32_t HmFixInvertedPixels(uint8_t* bgra, const rdpPointer* pointer)
+{
+    const uint32_t w = pointer->width;
+    const uint32_t h = pointer->height;
+    const uint32_t bpp = pointer->xorBpp;
+    const uint8_t* andMask = pointer->andMaskData;
+    const uint8_t* xorMask = pointer->xorMaskData;
+    if (!andMask || !xorMask || (bpp != 1 && bpp != 16 && bpp != 24 && bpp != 32))
+        return 0;
+    size_t andStep = (w + 7) / 8;
+    andStep += andStep % 2;
+    const size_t xorBytes = bpp / 8; // 1bpp 时为 0，走位读取
+    size_t xorStep = (bpp == 1) ? andStep : static_cast<size_t>(w) * xorBytes;
+    xorStep += xorStep % 2;
+    if (andStep * h > pointer->lengthAndMask || xorStep * h > pointer->lengthXorMask)
+        return 0;
+
+    std::vector<uint8_t> inv(static_cast<size_t>(w) * h, 0);
+    uint32_t count = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t srcY = (bpp == 1) ? y : (h - 1 - y);
+        const uint8_t* andRow = andMask + andStep * srcY;
+        const uint8_t* xorRow = xorMask + xorStep * srcY;
+        for (uint32_t x = 0; x < w; x++) {
+            if (!(andRow[x / 8] & (0x80u >> (x % 8))))
+                continue;
+            bool white = false;
+            if (bpp == 1) {
+                white = (xorRow[x / 8] & (0x80u >> (x % 8))) != 0;
+            } else {
+                white = true;
+                for (size_t i = 0; i < xorBytes; i++)
+                    white = white && xorRow[x * xorBytes + i] == 0xFF;
+            }
+            if (!white)
+                continue;
+            uint8_t* px = bgra + 4ull * (static_cast<size_t>(y) * w + x);
+            const uint8_t fill = ((x + y) & 1) ? 0x00 : 0xFF; // FreeRDP 棋盘格在此处应有的颜色
+            if (px[0] != fill || px[1] != fill || px[2] != fill || px[3] != 0xFF)
+                continue;
+            inv[static_cast<size_t>(y) * w + x] = 1;
+            count++;
+        }
+    }
+    if (count == 0)
+        return 0;
+
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t* px = bgra + 4ull * (static_cast<size_t>(y) * w + x);
+            const size_t i = static_cast<size_t>(y) * w + x;
+            if (inv[i]) {
+                px[0] = px[1] = px[2] = 0x00;
+                px[3] = 0xFF;
+            } else if (px[3] == 0 &&
+                       ((x > 0 && inv[i - 1]) || (x + 1 < w && inv[i + 1]) || (y > 0 && inv[i - w]) ||
+                        (y + 1 < h && inv[i + w]))) {
+                px[0] = px[1] = px[2] = px[3] = 0xFF;
+            }
+        }
+    }
+    return count;
+}
+
 BOOL HmPointerNew(rdpContext* context, rdpPointer* pointer)
 {
     HmPointer* p = reinterpret_cast<HmPointer*>(pointer);
@@ -278,6 +348,9 @@ BOOL HmPointerNew(rdpContext* context, rdpPointer* pointer)
         p->bgra = nullptr;
         return FALSE;
     }
+    const uint32_t inverted = HmFixInvertedPixels(p->bgra, pointer);
+    HMLOGI("pointer new %{public}ux%{public}u bpp=%{public}u hot=(%{public}u,%{public}u) inverted=%{public}u",
+           pointer->width, pointer->height, pointer->xorBpp, pointer->xPos, pointer->yPos, inverted);
     return TRUE;
 }
 
